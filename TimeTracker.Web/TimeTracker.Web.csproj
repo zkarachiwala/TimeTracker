@@ -18,9 +18,9 @@
     <PackageReference Include="Microsoft.Extensions.Diagnostics.HealthChecks.EntityFrameworkCore" Version="10.0.15" />
     <PackageReference Include="MudBlazor" Version="9.14.0" />
     <PackageReference Include="PublicHoliday" Version="4.0.2" />
-    <PackageReference Include="Scalar.AspNetCore" Version="3.3.0" />
+    <PackageReference Include="Scalar.AspNetCore" Version="3.4.3" />
     <PackageReference Include="Mapster" Version="10.0.14" />
-    <PackageReference Include="Serilog.AspNetCore" Version="11.0.0" />
+    <PackageReference Include="Serilog.AspNetCore" Version="11.0.1" />
     <PackageReference Include="System.Linq.Dynamic.Core" Version="1.8.0" />
     <PackageReference Include="Microsoft.EntityFrameworkCore" Version="10.0.15" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" Version="10.0.15" />
