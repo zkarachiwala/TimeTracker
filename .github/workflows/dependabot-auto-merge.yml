@@ -36,5 +36,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_URL: ${{ github.event.pull_request.html_url }}
         run: |
-          gh pr checks "$PR_URL" --watch
+          # --required is essential: without it this job waits on its own check too, and
+          # hangs until GitHub cancels it at the 6-hour limit.
+          gh pr checks "$PR_URL" --watch --required
           gh pr merge "$PR_URL" --squash --delete-branch
