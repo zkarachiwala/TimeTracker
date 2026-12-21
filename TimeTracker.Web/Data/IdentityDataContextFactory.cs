@@ -25,7 +25,7 @@ public class IdentityDataContextFactory : IDesignTimeDbContextFactory<IdentityDa
             configuration, isDevelopment, "IdentityConnection", "MigrationsDbUser", "MigrationsDbPassword");
 
         var optionsBuilder = new DbContextOptionsBuilder<IdentityDataContext>();
-        optionsBuilder.UseSqlServer(connectionString);
+        optionsBuilder.UseSqlServer(connectionString, SqlServerRetryPolicy.Apply);
 
         return new IdentityDataContext(optionsBuilder.Options);
     }

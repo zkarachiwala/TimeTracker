@@ -41,6 +41,10 @@ Architectural decisions that were non-obvious, had meaningful alternatives, or a
 | [ADR-033](#adr-033-named-rls_bypass-role-over-blanket-db_owner-rls-exemption) | Named `rls_bypass` role over blanket `db_owner` RLS exemption | 2026-07 | Accepted |
 | [ADR-034](#adr-034-securitystamp-session-revocation-over-a-redis-backed-revocation-list) | `SecurityStamp` session revocation over a Redis-backed revocation list | 2026-06 | Accepted |
 | [ADR-035](#adr-035-idesigntimedbcontextfactory-for-a-least-privilege-local-app-login) | `IDesignTimeDbContextFactory` for a least-privilege local app login | 2026-08 | Accepted |
+| [ADR-036](#adr-036-bounded-connection-retry-over-keeping-the-database-warm) | Bounded connection retry over keeping the database warm | 2026-08 | Accepted |
+| [ADR-037](#adr-037-persistent-component-state-for-wasm-auth-instead-of-a-client-side-api-call) | Persistent Component State for WASM auth instead of a client-side API call | 2026-08 | Accepted |
+| [ADR-038](#adr-038-caller-supplied-iana-time-zone-for-local-date-queries) | Caller-supplied IANA time zone for local-date queries | 2026-10 | Accepted |
+| [ADR-039](#adr-039-github-app-installation-token-over-fine-grained-pat-for-the-backup-push) | GitHub App installation token over fine-grained PAT for the backup push | 2026-10 | Accepted |
 
 ---
 
@@ -337,7 +341,7 @@ Architectural decisions that were non-obvious, had meaningful alternatives, or a
 **Decision:** Full authenticated Playwright suite runs locally via the pre-push hook. CI runs a smoke test only — curl the production login page and assert HTTP 200. This is the correct split given the infrastructure constraints.
 
 **How it works:**
-- `GlobalSetup.cs` (`[SetUpFixture]`) starts the app automatically if not running, then calls `/api/dev/login` (a Development-only endpoint) via Playwright's `APIRequestContext` to obtain a fresh auth cookie. `dotnet test` is the only command needed — no manual steps, no pre-generated tokens.
+- `GlobalSetup.cs` (`[SetUpFixture]`) starts the app automatically if not running, then calls `/api/dev/login` (a Development-only endpoint) via Playwright's `APIRequestContext` to obtain a fresh auth cookie. `dotnet test` is the only command needed — no manual steps, no pre-generated tokens to capture or rotate by hand. (As of #341, the endpoint additionally requires a `DevTools:LoginToken` header as defense-in-depth against a misconfigured `ASPNETCORE_ENVIRONMENT`; `AppFixture.cs` reads the same config value the app does, so this remains fully automated — nothing for a human to type or keep in sync.)
 - The pre-push hook runs the full suite when app code changes. Doc-only or test-only pushes skip it.
 - CI (`deploy.yml` `smoke` job) curls `https://timetracker-zak.azurewebsites.net/login` after deploy and fails the pipeline if it does not return HTTP 200.
 
@@ -548,7 +552,7 @@ Enable with: `SQL_SERVER_RLS_TESTS=true SQL_SERVER_ADMIN_CONNECTION=... SQL_SERV
 - **~~`db_owner` on the database~~ `db_ddladmin` + `db_datareader` + `rls_bypass`** *(revised 2026-07, see [ADR-033](#adr-033-named-rls_bypass-role-over-blanket-db_owner-rls-exemption))* — two constraints drive this: (1) SqlPackage requires `DBCC SHOW_STATISTICS` to analyse indexes, which requires `db_owner` or `db_ddladmin`; `db_datareader` alone is insufficient. (2) RLS filter policies block all rows for a connection with no `SESSION_CONTEXT`, so the export needs an exemption or it produces empty tables.
   <br><br>
   Constraint (2) was originally solved with `db_owner`, on the incorrect belief that `db_owner` is exempt from RLS by design — it is not; it was exempt only because the predicates named it. Membership of the `rls_bypass` role now covers (2) explicitly, leaving only (1), which `db_ddladmin` satisfies. This is a real reduction: `db_owner` can manage role membership and so could add itself to `rls_bypass`; `db_ddladmin` cannot self-elevate. It also resolves the "worth reviewing" caveat recorded below.
-- **Fine-grained PAT for the repo push** — OIDC cannot push to GitHub; a PAT is required. A fine-grained PAT scoped to `TimeTracker-backups` with `contents: write` only is the minimum possible credential. It cannot read or write any other repository.
+- **~~Fine-grained PAT~~ GitHub App installation token for the repo push** *(revised 2026-10, see [ADR-039](#adr-039-github-app-installation-token-over-fine-grained-pat-for-the-backup-push))* — originally: OIDC cannot push to GitHub; a PAT is required. A fine-grained PAT scoped to `TimeTracker-backups` with `contents: write` only is the minimum possible credential. It cannot read or write any other repository.
 - **Private repo over artifact** — GitHub Actions artifacts on public repositories are downloadable by any unauthenticated user. A `.bacpac` contains all user data; a private repository is the correct boundary.
 
 **Consequences:**
@@ -556,7 +560,7 @@ Enable with: `SQL_SERVER_RLS_TESTS=true SQL_SERVER_ADMIN_CONNECTION=... SQL_SERV
 - ✅ No stored client secrets anywhere — OIDC for Azure, fine-grained PAT for GitHub
 - ✅ Backup credential is isolated — cannot deploy code or access any Azure resource other than firewall rules on one SQL server
 - ✅ 30-day rolling retention is managed automatically — no manual cleanup
-- ❌ Fine-grained PATs expire (maximum 1 year) — requires a calendar reminder to rotate `BACKUP_REPO_TOKEN` annually
+- ❌ ~~Fine-grained PATs expire (maximum 1 year) — requires a calendar reminder to rotate `BACKUP_REPO_TOKEN` annually~~ — this is exactly what broke: the PAT expired and backups failed silently for a week ([#441](https://github.com/zkarachiwala/TimeTracker/issues/441)). Resolved by [ADR-039](#adr-039-github-app-installation-token-over-fine-grained-pat-for-the-backup-push)
 - ❌ `db_owner` on the database is broader than ideal — necessary given SqlPackage and RLS constraints, but worth reviewing if either changes in a future SqlPackage version
 
 ---
@@ -920,6 +924,7 @@ Rolled out as two migrations rather than one: `AddRlsBypassRole` creates the rol
 - ❌ Revocation is only checked every 30 minutes (the validation interval), not on every single request — a revoked cookie can still be used for up to that window. Acceptable trade-off for a personal app; a tighter interval increases DB round-trips per request
 - ❌ This approach does not generalise past a single logical database — if the app ever needed multi-region or cross-database session state, a shared store (Redis or similar) would become necessary again
 
+
 ---
 
 ## ADR-035: `IDesignTimeDbContextFactory` for a least-privilege local app login
@@ -948,3 +953,136 @@ Rolled out as two migrations rather than one: `AddRlsBypassRole` creates the rol
 - ✅ Both WSL2 (primary) and the dev container (secondary) get the same credential split, via a manual documented step and an automated bootstrap script respectively
 - ❌ Two credential pairs to manage locally instead of one (`DbUser`/`DbPassword` and `MigrationsDbUser`/`MigrationsDbPassword`) — mirrors the production split already established by ADR-031, so not a new pattern, just a second place it now applies
 - ❌ The dev container's login-creation script depends on `docker compose` being callable from inside the `app` container via the `docker-outside-of-docker` feature, and on the exact `mssql-tools18` path in the `db` image — both verified against the current image but a future base-image bump could shift either
+
+---
+
+## ADR-036: Bounded connection retry over keeping the database warm
+
+**Date:** 2026-08 — **Status:** Accepted
+
+**Context:** The production database is the Azure SQL free offer — serverless, General Purpose, auto-pausing when idle ([ADR-003](#adr-003-zero-cost-hosting-azure-f1--azure-sql-free), [TD4](technical-debt.md#infrastructure--compute)). The first connection after a pause returns error 40613, "Database is not currently available", while compute resumes; a resume takes roughly 60–90 seconds. EF Core's default `SqlServerExecutionStrategy` performs no retries at all, so that first connection simply fails.
+
+This surfaced when the `migrate` job of `deploy.yml` failed on the merge of [#336](https://github.com/zkarachiwala/TimeTracker/pull/336). `dotnet ef database update` is the pipeline's first contact with the database — `migrations script` generates offline and never connects — so it takes the cold hit every time. `Publish & Deploy` and `Production Smoke Test` are gated on that job, so a paused database blocks the whole deployment. The running app had the same gap: the first user request after a pause hit an unretried 40613.
+
+The obvious-looking fix — keep the database warm with a periodic ping — is not viable, and the arithmetic is worth recording so it is not proposed again. Preventing a pause requires pinging more often than the auto-pause delay, whose minimum is 15 minutes. Any such schedule keeps the database online continuously:
+
+| | vCore seconds/month |
+|---|---|
+| Free allowance | 100,000 |
+| Online 24/7 at the 0.5 vCore floor | 30 × 86,400 × 0.5 = **1,296,000** |
+
+That is roughly 13× the allowance, exhausting it in about 2.3 days. Because the database was provisioned with `--free-limit-exhaustion-behavior AutoPause` ([`docs/azure-deployment.md`](azure-deployment.md)), exhaustion does not produce a bill — it makes the database **inaccessible until the first of the next calendar month**. A keep-alive ping would take the app offline for weeks. This is the same reasoning that already keeps the DB check out of `/health` ([ADR-019](#adr-019-serilog--health-endpoint--uptimerobot-over-application-insights), [`docs/architecture.md`](architecture.md)).
+
+**Decision:** Do not attempt to keep the database warm. Tolerate the resume instead: enable EF Core connection resiliency via `SqlServerRetryPolicy` (`TimeTracker.Web/Infrastructure/`), applied to both `UseSqlServer` calls in `Program.cs`. This swaps in `SqlServerRetryingExecutionStrategy`, which already classifies 40613 as transient.
+
+Retrying costs no additional vCore seconds — the database is resuming regardless, and the resume is paid for the moment anything connects. The retry budget is nonetheless bounded deliberately: 8 attempts with a 20-second backoff cap, roughly 105 seconds in total. That covers the upper end of a resume while sitting inside Azure App Service's 230-second request timeout, so a waking request completes rather than being cut off. It is bounded rather than open-ended because once the monthly allowance is gone the database cannot come back until the next month, and grinding away at it would achieve nothing.
+
+`DatabaseWarmupMiddleware` is the fallback when a resume outlasts that budget. Its recognised error set did not include 40613 — the `SqlException` branch returned before the general `DbException` fallback could catch it — so the precise scenario the middleware was written for produced a raw 500 instead of the "waking up" page. 40613 and Azure's related transient codes are now recognised, including when EF Core wraps them in `RetryLimitExceededException`.
+
+**Options considered:**
+
+| Option | Why rejected / accepted |
+|--------|-------------------------|
+| **Bounded `EnableRetryOnFailure` + warm-up middleware fallback** | Accepted — costs no extra vCore seconds, fixes CI and the running app from one definition, and fails over to a friendly page when a resume runs long |
+| Keep-alive ping (scheduled job, external monitor, or warm-up step in CI) | Rejected — the minimum 15-minute auto-pause delay means any effective ping keeps the database online permanently, blowing a 100,000 vCore-second allowance ~13× over and taking the app offline until the next calendar month |
+| Disable auto-pause (`-1`) | Rejected — the same arithmetic, stated outright |
+| Lower the auto-pause delay to reduce the idle tail | Not taken here; a separate, orthogonal lever. Shortening the delay cuts the per-wake cost (1,800 vCore seconds at 60 minutes, 450 at 15) but increases cold-start frequency for the user. Worth revisiting against measured consumption, and only tolerable because retry now exists |
+| Unbounded retry | Rejected — cannot succeed once the monthly allowance is exhausted, and would hang requests past App Service's timeout |
+
+**Consequences:**
+- ✅ The deploy pipeline survives a paused database instead of failing the migrate job and blocking deployment
+- ✅ The first user request after a pause now waits for the resume and succeeds, rather than erroring
+- ✅ 40613 finally reaches `DatabaseWarmupMiddleware`, so a long resume shows the "waking up" page instead of a raw 500
+- ✅ One shared definition covers the app and EF Core's design-time tooling
+- ❌ A request arriving during a resume can now block for up to ~105 seconds before failing. That is the cost of the free tier's auto-pause; the alternative is failing immediately
+- ❌ Retry cannot help if the monthly vCore allowance is exhausted — the database is then unavailable until the next calendar month regardless. Consumption still needs watching
+- ❌ The retry budget is a fixed constant, not derived from measured resume times. If Azure's resume latency changes materially, the number needs revisiting
+
+---
+
+## ADR-037: Persistent Component State for WASM auth instead of a client-side API call
+
+**Date:** 2026-08 — **Status:** Accepted
+
+**Context:** The app is a Blazor Web App with global `InteractiveWebAssembly` rendering ([ADR-001](#adr-001-global-wasm-rendering-over-ssr--wasm-islands)) using ASP.NET Core Identity cookie auth ([ADR-005](#adr-005-cookie-based-auth-over-jwt)). Every page is server-rendered once (SSR prerender) and then hydrated by the WASM client. Determining the WASM client's `AuthenticationState` was hand-rolled: `CookieAuthenticationStateProvider` (`TimeTracker.Client`) called `GET /api/auth/user` over `HttpClient` on every page load, re-deriving from scratch an answer the server had already computed moments earlier during SSR.
+
+This was flaky in practice — the symptom reported was needing to close the browser or flush cache to log back in, recurring across sessions. Investigation found two compounding causes:
+
+1. `CookieAuthenticationStateProvider` originally cached `Anonymous()` on *any* exception from that call, including a transient one, permanently locking the page into "logged out" for that load (fixed separately in the offline-resilience work, see [offline-resilience-plan.md](plans/offline-resilience-plan.md)).
+2. Structurally, the call itself is a live network round trip on every page load, gated by the `auth-status` rate-limit policy (`RateLimitingServiceExtensions`, 10 requests/minute) whose partition key falls back to the request host for anonymous callers — meaning it isn't even scoped per browser session — and it races against the SSR pass that already has the correct answer.
+
+Fixing the caching bug alone left the underlying round trip in place — still a source of transient failures, still redundant with SSR. Microsoft's own guidance for this exact scenario (Blazor Web App, global WASM, Identity cookies) is not "call an API from the client" — it's `AddAuthenticationStateSerialization()`/`AddAuthenticationStateDeserialization()` with `PersistentComponentState`, documented at <https://learn.microsoft.com/en-us/aspnet/core/blazor/security/index?view=aspnetcore-10.0>:
+
+> "Authenticating on the server rather than the client allows the app to access authentication state during prerendering and before the .NET WebAssembly runtime is initialized. The custom `AuthenticationStateProvider` implementations use the Persistent Component State service (`PersistentComponentState`) to serialize the authentication state into HTML comments and then read it back from WebAssembly to create a new `AuthenticationState` instance."
+
+**Decision:** Adopt the documented pattern. `TimeTracker.Web/Program.cs` calls `.AddAuthenticationStateSerialization()` after `AddInteractiveWebAssemblyComponents()`, serializing the `AuthenticationState` the server already computed into the prerendered HTML. `TimeTracker.Client/Program.cs` calls `.AddAuthenticationStateDeserialization()`, which registers a framework-supplied `AuthenticationStateProvider` that reads that embedded state back out of `PersistentComponentState` on hydration — no network call. `CookieAuthenticationStateProvider` is deleted; it has no remaining purpose.
+
+**Options considered:**
+
+| Option | Why rejected / accepted |
+|--------|-------------------------|
+| **`AddAuthenticationStateSerialization`/`Deserialization` + `PersistentComponentState`** | Accepted — Microsoft's documented pattern for this exact render mode + auth combination; zero extra network round trips; removes the rate-limit and race-condition exposure entirely rather than patching around it |
+| Keep `CookieAuthenticationStateProvider`, just harden its error handling | Rejected — this is what the offline-resilience work's Stage A initially did; it stops a failed check from permanently sticking, but the check itself remains a live, rate-limited, redundant network call. Treats the symptom, not the structural cause |
+| Standalone Blazor WASM auth library (`Microsoft.AspNetCore.Components.WebAssembly.Authentication`'s full OIDC/MSAL flow, `RemoteAuthenticatorView`) | Rejected — that's Microsoft's guidance for *standalone* WASM apps calling a separate API with token-based auth. This app is hosted, cookie-based, and already has server-side Identity; adopting the full OIDC client flow would mean re-architecting authentication, not fixing a bug. (The `AddAuthenticationStateDeserialization` extension method used here does live in that same NuGet package, but it's the narrow persistent-state piece, not the OIDC flow) |
+
+**Consequences:**
+- ✅ WASM hydration no longer depends on a live network call to determine auth state — removes an entire class of "backend is briefly unreachable → app looks logged out" failure, independent of the offline-resilience work's other stages
+- ✅ Removes redundant work: the server's SSR-computed `AuthenticationState` is reused instead of re-derived
+- ✅ No longer subject to the `auth-status` rate-limit policy at all for this check
+- ✅ Less code to maintain — `CookieAuthenticationStateProvider` and its tests are deleted; the framework owns this now
+- ❌ `GET /api/auth/user` and `CookieCredentialHandler` remain in place for other purposes (the `/api/auth/providers` call on the login page still needs a live request, since that page has no authenticated user to serialize) — this ADR only removes the round trip for *authenticated-state detection*, not every auth-adjacent client call
+- ❌ Adds a new package dependency (`Microsoft.AspNetCore.Components.WebAssembly.Authentication`) to `TimeTracker.Client` solely for this one extension method
+
+---
+
+## ADR-038: Caller-supplied IANA time zone for local-date queries
+
+**Date:** 2026-10 — **Status:** Accepted
+
+**Context:** Time entries are stored in UTC and the API serialises them with a `Z` suffix. The server (Azure App Service) also runs in UTC. Anything that asks "which day/year does this entry belong to?" was answering in UTC: the WASM client took `.Date`/`.Year` straight off UTC timestamps ([#430](https://github.com/zkarachiwala/TimeTracker/issues/430)), and the server's `GET /api/timeentries/today` and `/year/{year}/all` used `DateTime.Today` and `Start.Year` ([#431](https://github.com/zkarachiwala/TimeTracker/issues/431)). For a user in AEDT (UTC+11), every entry started before 11:00 showed up under the previous day, and 1 January mornings counted towards the previous year.
+
+**Decision:**
+- **Client display logic** converts to browser-local time before taking date parts (`LocalDates.ToLocal()`, `TimeEntryFilters`).
+- **Server period queries** take the caller's IANA time zone id as a required `tz` query parameter (`/today?tz=Australia/Sydney`, `/year/2026/all?tz=Australia/Sydney`). `LocalDateRange` resolves the zone with `TimeZoneInfo`, converts the local day/year into a half-open UTC range, and the query filters `Start >= FromUtc && Start < ToUtc`. A missing or unknown `tz` returns 400. The client sends `TimeZoneInfo.Local.Id`, which Blazor WASM populates from the browser.
+
+**Options considered:**
+
+| Option | Why rejected / accepted |
+|--------|-------------------------|
+| **IANA zone id as a query parameter** | Accepted — DST-correct (uses the zone's rules, not a fixed offset); routes are unchanged, so Playwright wait predicates on `/api/timeentries/today` and the testing docs stay valid; the API keeps its readable "today"/"year" semantics for external consumers (future Zoho integration) |
+| Client computes a UTC `from`/`to` range (`/range?from=&to=`) | Rejected — equally correct and more general, but replaces two readable endpoints with a generic one and would have required changing every Playwright predicate keyed on `/today`. Remains a good option if arbitrary date ranges are ever needed |
+| UTC offset parameter (e.g. `?offset=660`) | Rejected — an offset is a point-in-time fact, not a zone; it gives wrong boundaries on DST-transition days and for year ranges that span both offsets |
+| Store a time zone per user in the database | Rejected for now — more moving parts (settings UI, migration) and wrong when the user travels; the browser already knows the current zone |
+| Keep UTC semantics | Rejected — this is the bug |
+
+**Consequences:**
+- ✅ "Today" and "year" match what the user sees on their clock, including across DST changes
+- ✅ Range filters on `Start` are sargable — SQL Server can use an index, unlike `Start.Date == …` / `Start.Year == …`
+- ✅ Zone handling is explicit and unit-testable (`LocalDateRange` takes a `TimeZoneInfo`; client helpers take an optional zone)
+- ❌ `tz` is now required on those two endpoints — any external caller must supply it
+- ❌ SSR prerender runs on the server, where `TimeZoneInfo.Local` is UTC; the prerendered pass can show the UTC day until WASM hydrates and reloads. Acceptable because the interactive render replaces it immediately
+- ❌ The paginated `ITimeEntryQueryService` endpoints (`/year|month|day/.../{skip}/{limit}`) still use UTC date parts. They are not called by the UI; tracked as a follow-up in #431
+
+---
+
+## ADR-039: GitHub App installation token over fine-grained PAT for the backup push
+
+**Date:** 2026-10 — **Status:** Accepted — **Closes:** [#441](https://github.com/zkarachiwala/TimeTracker/issues/441)
+
+**Context:** The nightly backup ([ADR-021](#adr-021-nightly-bacpac-export-to-private-github-repo)) pushed to the private `TimeTracker-backups` repo with a fine-grained PAT stored as `BACKUP_REPO_TOKEN`. The PAT was created with a 90-day expiry on 2026-07-15; from 2026-10-14 every run failed at `git clone` with "Invalid username or token", and no backup was taken for a week. GitHub's own guidance is that "for long-lived integrations, you should use a GitHub App".
+
+**Options considered:**
+
+| Option | Why rejected / accepted |
+|--------|-------------------------|
+| **GitHub App + `actions/create-github-app-token`** | Accepted — a fresh installation token per run, valid 1 hour and revoked when the job ends, scoped to one repo with `contents: write`. The long-lived credential (the app's private key) does not expire, and the token is not tied to a personal account |
+| Rotate the PAT (same or longer expiry) | Rejected — recreates the same failure on a timer; relies on a calendar reminder |
+| Non-expiring fine-grained PAT | Rejected — allowed by GitHub, but a permanent bearer token tied to a personal account; a leak is valid until someone notices |
+| Deploy key (SSH) on the backup repo | Viable — no expiry, single-repo scope. Rejected because the key is itself a permanent bearer credential used directly by `git`; the app keeps the per-run credential short-lived |
+
+**Consequences:**
+- ✅ No expiry-driven outages; no rotation reminder
+- ✅ The credential used by `git` lives at most 1 hour and is revoked at job end
+- ✅ Backup commits are attributed to the app's bot identity, not `github-actions[bot]`
+- ❌ One more thing to provision (app registration + installation) when rebuilding the setup — documented in `docs/azure-deployment.md` Step G
+- ❌ The private key is still a long-lived secret; if it leaks, regenerate it on the app's settings page (old keys can be deleted there)

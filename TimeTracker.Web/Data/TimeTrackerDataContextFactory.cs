@@ -27,7 +27,7 @@ public class TimeTrackerDataContextFactory : IDesignTimeDbContextFactory<TimeTra
             configuration, isDevelopment, "TimeTrackerConnection", "MigrationsDbUser", "MigrationsDbPassword");
 
         var optionsBuilder = new DbContextOptionsBuilder<TimeTrackerDataContext>();
-        optionsBuilder.UseSqlServer(connectionString);
+        optionsBuilder.UseSqlServer(connectionString, SqlServerRetryPolicy.Apply);
 
         return new TimeTrackerDataContext(optionsBuilder.Options);
     }

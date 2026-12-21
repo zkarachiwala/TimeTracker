@@ -29,6 +29,20 @@ public class TimeEntryService : ITimeEntryService, ITimeEntryQueryService
                 .ThenInclude(p => p.Client)
             .Where(te => te.UserId == userId && !te.IsDeleted && !te.Project.IsDeleted);
 
+    // ADR-024: ProjectUser is a time-allocation gate — the project dropdown restricts choice to
+    // assigned projects, and writes must enforce the same rule server-side rather than trusting
+    // the client to only ever submit an assigned ProjectId. See #338. A null ProjectId (no project
+    // assignment change) has nothing to check.
+    private static async Task EnsureAssignedToProjectAsync(TimeTrackerDataContext ctx, string userId, int? projectId, CancellationToken ct)
+    {
+        if (projectId is null) return;
+
+        var isAssigned = await ctx.ProjectUsers
+            .AnyAsync(pu => pu.ProjectId == projectId && pu.UserId == userId, ct);
+        if (!isAssigned)
+            throw new EntityNotFoundException($"Project {projectId} not found.");
+    }
+
     private TimeEntryResponse Enrich(TimeEntry entry)
     {
         var dto = entry.Adapt<TimeEntryResponse>();
@@ -53,10 +67,25 @@ public class TimeEntryService : ITimeEntryService, ITimeEntryQueryService
         return entry is null ? null : Enrich(entry);
     }
 
-    public async Task CreateTimeEntry(TimeEntryCreateRequest request, CancellationToken ct = default)
+    public async Task<TimeEntryResponse> CreateTimeEntry(TimeEntryCreateRequest request, CancellationToken ct = default)
     {
         var userId = await GetUserIdAsync();
         await using var ctx = await _contextFactory.CreateDbContextAsync(ct);
+
+        // Idempotency for the offline sync queue (Stage B): a replayed create (e.g. a retry after
+        // the original response was lost) with the same ClientRequestId returns the row already
+        // created instead of inserting a duplicate. Check-then-insert, not atomic — a true
+        // concurrent double-send with the same tag would hit the unique index and throw rather than
+        // being silently deduplicated, but the client only ever sends one tag from one place at a
+        // time, so that race is not expected in practice.
+        if (request.ClientRequestId is not null)
+        {
+            var existing = await UserEntries(ctx, userId)
+                .FirstOrDefaultAsync(te => te.ClientRequestId == request.ClientRequestId, ct);
+            if (existing is not null) return Enrich(existing);
+        }
+
+        await EnsureAssignedToProjectAsync(ctx, userId, request.ProjectId, ct);
         var entry = new TimeEntry
         {
             ProjectId = request.ProjectId,
@@ -64,10 +93,17 @@ public class TimeEntryService : ITimeEntryService, ITimeEntryQueryService
             End = request.End,
             Note = request.Note,
             UserId = userId,
+            ClientRequestId = request.ClientRequestId,
             DateCreated = DateTime.Now
         };
         ctx.TimeEntries.Add(entry);
         await ctx.SaveChangesAsync(ct);
+
+        // Enrich needs entry.Project (and Project.Client) for the award-rate calc, which a freshly
+        // Add()-ed entity doesn't have populated — re-fetch via the same query shape used everywhere
+        // else in this service, which already includes both.
+        var saved = await UserEntries(ctx, userId).FirstAsync(te => te.Id == entry.Id, ct);
+        return Enrich(saved);
     }
 
     public async Task UpdateTimeEntry(int id, TimeEntryUpdateRequest request, CancellationToken ct = default)
@@ -77,6 +113,7 @@ public class TimeEntryService : ITimeEntryService, ITimeEntryQueryService
         var entry = await ctx.TimeEntries
             .FirstOrDefaultAsync(te => te.Id == id && te.UserId == userId && !te.IsDeleted, ct)
             ?? throw new EntityNotFoundException($"Time entry {id} not found.");
+        await EnsureAssignedToProjectAsync(ctx, userId, request.ProjectId, ct);
 
         entry.ProjectId = request.ProjectId;
         entry.Start = request.Start;
@@ -132,12 +169,13 @@ public class TimeEntryService : ITimeEntryService, ITimeEntryQueryService
             .Where(te => te.Start.Year == year && te.Start.Month == month && te.Start.Day == day), userId, skip, limit, ct);
     }
 
-    public async Task<List<TimeEntryResponse>> GetAllTimeEntriesByYear(int year, CancellationToken ct = default)
+    public async Task<List<TimeEntryResponse>> GetAllTimeEntriesByYear(int year, string timeZoneId, CancellationToken ct = default)
     {
+        var range = LocalDateRange.ForYear(year, LocalDateRange.ResolveTimeZone(timeZoneId));
         var userId = await GetUserIdAsync();
         await using var ctx = await _contextFactory.CreateDbContextAsync(ct);
         var entries = await UserEntries(ctx, userId)
-            .Where(te => te.Start.Year == year)
+            .Where(te => te.Start >= range.FromUtc && te.Start < range.ToUtc)
             .ToListAsync(ct);
         return EnrichList(entries);
     }
@@ -153,13 +191,13 @@ public class TimeEntryService : ITimeEntryService, ITimeEntryQueryService
         return entry is null ? null : Enrich(entry);
     }
 
-    public async Task<List<TimeEntryResponse>> GetTodaysTimeEntries(CancellationToken ct = default)
+    public async Task<List<TimeEntryResponse>> GetTodaysTimeEntries(string timeZoneId, CancellationToken ct = default)
     {
+        var range = LocalDateRange.Today(LocalDateRange.ResolveTimeZone(timeZoneId), DateTime.UtcNow);
         var userId = await GetUserIdAsync();
-        var today = DateTime.Today;
         await using var ctx = await _contextFactory.CreateDbContextAsync(ct);
         var entries = await UserEntries(ctx, userId)
-            .Where(te => te.Start.Date == today)
+            .Where(te => te.Start >= range.FromUtc && te.Start < range.ToUtc)
             .OrderByDescending(te => te.Start)
             .ToListAsync(ct);
         return EnrichList(entries);
