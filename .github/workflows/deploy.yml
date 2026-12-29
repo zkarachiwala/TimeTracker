@@ -20,7 +20,14 @@ jobs:
   check:
     name: Check for code changes
     runs-on: ubuntu-latest
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    # Security: the `branches: [main]` filter above matches the branch NAME only, so a PR
+    # from a fork's own `main` would also match. Only follow pushes to this repo's main.
+    # Every other job depends on this one, so this guards the whole workflow.
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository) }}
     outputs:
       code: ${{ steps.diff.outputs.code }}
     steps:
